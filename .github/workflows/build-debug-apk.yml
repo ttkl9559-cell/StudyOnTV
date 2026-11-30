@@ -1,0 +1,108 @@
+name: 编译 Debug APK（自用，不参与上游 CI）
+
+# 仅用于我自己在 fork 上出调试包、装到真机验证。
+# debug 包名带 .debug 后缀（com.studyontv.tv.debug / com.studyontv.mobile.debug），
+# 可以和正式版共存，不会覆盖家里正在用的版本。
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: '要编译的分支 / tag / commit（留空则用触发这次运行的分支）'
+        required: false
+        type: string
+  push:
+    branches:
+      - 'fix/**'
+      - 'feat/**'
+      - 'ci/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: debug-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: 编译 TV + Mobile Debug APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+
+      - name: 设置 JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: 设置 Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: parent-ui/package-lock.json
+
+      - name: 设置 Gradle 8.14.3
+        uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.14.3'
+
+      - name: 安装 parent-ui 依赖
+        working-directory: parent-ui
+        run: npm ci
+
+      - name: 构建 parent-ui（生成 admin/，Android 编译依赖它）
+        working-directory: parent-ui
+        run: npm run build
+
+      - name: 编译 TV + Mobile Debug APK
+        working-directory: app/native
+        run: gradle assembleTvDebug assembleMobileDebug --no-daemon
+
+      # 单测失败不阻塞出包：自用场景优先拿到 APK 上机验证，
+      # 真要提交 PR 时由上游 pr-check.yml 做严格把关。
+      - name: 单元测试（不阻塞出包）
+        working-directory: app/native
+        continue-on-error: true
+        run: gradle testTvDebugUnitTest testMobileDebugUnitTest :parent:testDebugUnitTest --no-daemon
+
+      - name: 汇总产物信息
+        working-directory: app/native
+        run: |
+          {
+            echo "### 编译结果"
+            echo ""
+            echo "- 提交：\`${{ github.sha }}\`"
+            echo "- 分支：\`${{ inputs.ref || github.ref_name }}\`"
+            echo ""
+            echo "| APK | 大小 | SHA-256 |"
+            echo "|---|---|---|"
+            for f in app/build/outputs/apk/tv/debug/*.apk app/build/outputs/apk/mobile/debug/*.apk; do
+              [ -f "$f" ] || continue
+              echo "| $(basename "$f") | $(du -h "$f" | cut -f1) | $(sha256sum "$f" | cut -d' ' -f1) |"
+            done
+            echo ""
+            echo "> debug 包包名带 \`.debug\` 后缀，可与正式版共存。"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 上传 TV Debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: StudyOnTV-TV-debug-${{ github.run_number }}
+          path: app/native/app/build/outputs/apk/tv/debug/*.apk
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: 上传 Mobile Debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: StudyOnTV-Mobile-debug-${{ github.run_number }}
+          path: app/native/app/build/outputs/apk/mobile/debug/*.apk
+          retention-days: 7
+          if-no-files-found: error
